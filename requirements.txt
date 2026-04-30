@@ -1,0 +1,28 @@
+# 短视频素材批量剪辑与自动混剪工具依赖配置
+# Video Editor - Dependencies
+
+# 核心视频处理库
+moviepy>=1.0.3
+
+# 图像处理库
+numpy>=1.19.0
+Pillow>=8.0.0
+
+# 音频处理（可选，但推荐）
+imageio>=2.9.0
+imageio-ffmpeg>=0.4.0
+
+# 高级滤镜效果（可选）
+scipy>=1.5.0
+
+# 进度条显示
+tqdm>=4.50.0
+
+# 命令行界面
+click>=7.0.0
+
+# 配置文件处理
+pyyaml>=5.0.0
+
+# 数据验证
+pydantic>=1.8.0
