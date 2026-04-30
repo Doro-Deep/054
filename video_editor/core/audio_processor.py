@@ -315,7 +315,25 @@ class AudioProcessor:
         返回:
             输出文件路径列表
         """
-        from .video_processor import VideoProcessor
+        # 尝试导入 VideoProcessor
+        # 注意: 这里使用相对导入，需要完整的包结构才能工作
+        # 如果单独运行此文件，会导入失败
+        try:
+            from .video_processor import VideoProcessor
+        except ImportError as e:
+            # 相对导入失败，可能是单独运行此文件
+            # 尝试其他导入方式，或提供友好的错误提示
+            try:
+                # 尝试从 video_editor.core 导入
+                from video_editor.core.video_processor import VideoProcessor
+            except ImportError:
+                raise ImportError(
+                    f"无法导入 VideoProcessor: {str(e)}\n"
+                    "请确保：\n"
+                    "1. 完整的包结构存在（video_editor/core/ 目录）\n"
+                    "2. 从项目根目录运行程序\n"
+                    "3. 或者使用 main.py 作为入口点"
+                )
 
         # 确保输出目录存在
         os.makedirs(output_dir, exist_ok=True)
@@ -384,7 +402,17 @@ class AudioProcessor:
         返回:
             输出文件路径
         """
-        from .video_processor import VideoProcessor
+        # 尝试导入 VideoProcessor
+        try:
+            from .video_processor import VideoProcessor
+        except ImportError as e:
+            try:
+                from video_editor.core.video_processor import VideoProcessor
+            except ImportError:
+                raise ImportError(
+                    f"无法导入 VideoProcessor: {str(e)}\n"
+                    "请确保完整的包结构存在，并从项目根目录运行程序。"
+                )
 
         video_processor = VideoProcessor()
         video_clip = video_processor.load_video(video_file)

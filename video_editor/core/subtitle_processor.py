@@ -12,11 +12,37 @@ from pathlib import Path
 
 # 字幕处理库导入
 try:
-    from moviepy.editor import TextClip, CompositeVideoClip, ColorClip
+    from moviepy.editor import TextClip, CompositeVideoClip, ColorClip, ImageClip
     from moviepy.video.tools.subtitles import SubtitlesClip
     MOVIEPY_AVAILABLE = True
 except ImportError:
     MOVIEPY_AVAILABLE = False
+
+# 检查 PIL/Pillow 是否可用（作为 ImageMagick 的备选方案）
+try:
+    from PIL import Image, ImageDraw, ImageFont
+    PIL_AVAILABLE = True
+except ImportError:
+    PIL_AVAILABLE = False
+
+# 检查 ImageMagick 是否可用
+IMAGEMAGICK_AVAILABLE = False
+if MOVIEPY_AVAILABLE:
+    try:
+        # 尝试创建一个简单的 TextClip 来检测 ImageMagick
+        from moviepy.config import get_setting
+        # 检查 IMAGEMAGICK_BINARY 设置
+        imagmagick_path = get_setting("IMAGEMAGICK_BINARY")
+        if imagmagick_path and os.path.exists(imagmagick_path):
+            IMAGEMAGICK_AVAILABLE = True
+    except:
+        # 如果配置检查失败，尝试实际创建一个 TextClip
+        try:
+            test_clip = TextClip("test", fontsize=10)
+            test_clip.close()
+            IMAGEMAGICK_AVAILABLE = True
+        except:
+            IMAGEMAGICK_AVAILABLE = False
 
 
 @dataclass
@@ -50,6 +76,7 @@ class SubtitleStyle:
     padding_x: int = 20  # 水平内边距
     padding_y: int = 10  # 垂直内边距
     alignment: str = 'center'  # 对齐方式：'left', 'center', 'right'
+    scale_to_video: bool = True  # 是否根据视频尺寸缩放字幕
 
 
 @dataclass
@@ -133,11 +160,35 @@ class SubtitleProcessor:
     def __init__(self):
         """
         初始化字幕处理器
+        检查必要的依赖库并提供友好的错误提示
         """
         if not MOVIEPY_AVAILABLE:
             raise ImportError(
                 "moviepy库未安装，请运行: pip install moviepy"
             )
+        
+        # 检查文字渲染能力
+        self._check_text_rendering_capability()
+
+    def _check_text_rendering_capability(self):
+        """
+        检查文字渲染能力
+        ImageMagick 是 moviepy TextClip 的主要后端，
+        PIL/Pillow 可作为备选方案
+        """
+        self.use_pil_fallback = False
+        
+        if not IMAGEMAGICK_AVAILABLE:
+            if PIL_AVAILABLE:
+                print("警告: ImageMagick 未安装或配置错误。")
+                print("将使用 PIL/Pillow 作为备选方案渲染字幕文字。")
+                print("注意: PIL 模式不支持描边、渐变等高级文字效果。")
+                print("建议安装 ImageMagick 以获得完整功能。")
+                self.use_pil_fallback = True
+            else:
+                print("警告: ImageMagick 和 PIL/Pillow 都不可用。")
+                print("字幕渲染功能将无法使用。")
+                print("请安装 ImageMagick 或运行: pip install Pillow")
 
     def parse_srt(self, file_path: str) -> List[SubtitleItem]:
         """
@@ -316,9 +367,12 @@ class SubtitleProcessor:
             raise ValueError(f"不支持的字幕格式: {file_ext}")
 
     def create_subtitle_clip(self, item: SubtitleItem, style: SubtitleStyle,
-                              video_size: Tuple[int, int]) -> TextClip:
+                              video_size: Tuple[int, int]):
         """
         创建单个字幕剪辑
+        根据可用的后端选择不同的渲染方式：
+        - 首选 ImageMagick (通过 moviepy TextClip)
+        - 备选 PIL/Pillow
         
         参数:
             item: 字幕项
@@ -326,7 +380,7 @@ class SubtitleProcessor:
             video_size: 视频尺寸（宽，高）
             
         返回:
-            TextClip对象
+            字幕剪辑对象 (TextClip 或 ImageClip)
         """
         # 计算字体大小（根据视频尺寸缩放）
         if style.scale_to_video:
@@ -335,18 +389,64 @@ class SubtitleProcessor:
         else:
             font_size = style.font_size
 
+        # 根据可用的后端选择渲染方式
+        if self.use_pil_fallback:
+            # 使用 PIL/Pillow 作为备选方案
+            return self._create_subtitle_clip_pil(item, style, video_size, font_size)
+        else:
+            # 使用 ImageMagick (首选方案，功能更完整)
+            return self._create_subtitle_clip_imagemagick(item, style, font_size)
+
+    def _create_subtitle_clip_imagemagick(self, item: SubtitleItem, 
+                                            style: SubtitleStyle, font_size: int):
+        """
+        使用 ImageMagick 创建字幕剪辑（首选方案）
+        支持描边、渐变等高级文字效果
+        
+        参数:
+            item: 字幕项
+            style: 字幕样式
+            font_size: 字体大小
+            
+        返回:
+            TextClip对象
+        """
         # 创建文本剪辑
-        text_clip = TextClip(
-            item.text,
-            font=style.font,
-            fontsize=font_size,
-            color=style.font_color,
-            stroke_color=style.stroke_color,
-            stroke_width=style.stroke_width,
-            method='label',
-            align=style.alignment,
-            interline=style.line_spacing
-        )
+        # 注意: method='label' 需要 ImageMagick 正确配置
+        # method='caption' 也需要 ImageMagick，但允许指定尺寸自动换行
+        
+        text_clip_params = {
+            'txt': item.text,
+            'font': style.font,
+            'fontsize': font_size,
+            'color': style.font_color,
+            'align': style.alignment,
+            'interline': style.line_spacing,
+            'method': 'label'  # 'label' 自动调整尺寸，'caption' 需指定 size
+        }
+        
+        # 只有当 stroke_width > 0 时才添加描边参数
+        # 这可以避免某些 ImageMagick 版本的兼容性问题
+        if style.stroke_width > 0 and style.stroke_color:
+            text_clip_params['stroke_color'] = style.stroke_color
+            text_clip_params['stroke_width'] = style.stroke_width
+        
+        try:
+            text_clip = TextClip(**text_clip_params)
+        except Exception as e:
+            # 如果 'label' 方法失败，尝试 'caption' 方法
+            # 'caption' 方法在某些 ImageMagick 配置下更稳定
+            print(f"警告: 使用 'label' 方法创建字幕失败，尝试 'caption' 方法...")
+            print(f"错误信息: {str(e)}")
+            
+            # 估算文本尺寸
+            estimated_width = len(item.text) * font_size * 0.6
+            estimated_height = font_size * 2
+            
+            text_clip_params['method'] = 'caption'
+            text_clip_params['size'] = (int(estimated_width), int(estimated_height))
+            
+            text_clip = TextClip(**text_clip_params)
 
         # 添加背景
         if style.bg_color:
@@ -372,10 +472,174 @@ class SubtitleProcessor:
         # 设置持续时间
         text_clip = text_clip.set_duration(item.end_time - item.start_time)
 
-        # 设置位置
-        text_clip = self._set_position(text_clip, style, video_size)
-
         return text_clip
+
+    def _create_subtitle_clip_pil(self, item: SubtitleItem, style: SubtitleStyle,
+                                    video_size: Tuple[int, int], font_size: int):
+        """
+        使用 PIL/Pillow 创建字幕剪辑（备选方案）
+        不支持描边等高级效果，但不需要 ImageMagick
+        
+        参数:
+            item: 字幕项
+            style: 字幕样式
+            video_size: 视频尺寸
+            font_size: 字体大小
+            
+        返回:
+            ImageClip对象
+        """
+        if not PIL_AVAILABLE:
+            raise RuntimeError(
+                "字幕渲染失败: ImageMagick 和 PIL/Pillow 都不可用。\n"
+                "请安装 ImageMagick 或运行: pip install Pillow\n"
+                "ImageMagick 下载地址: https://imagemagick.org/script/download.php"
+            )
+
+        # 解析颜色
+        def parse_color(color_str):
+            """解析颜色字符串为 RGB 元组"""
+            color_map = {
+                'white': (255, 255, 255),
+                'black': (0, 0, 0),
+                'red': (255, 0, 0),
+                'green': (0, 255, 0),
+                'blue': (0, 0, 255),
+                'yellow': (255, 255, 0),
+                'cyan': (0, 255, 255),
+                'magenta': (255, 0, 255),
+                'gray': (128, 128, 128),
+            }
+            
+            if isinstance(color_str, str):
+                color_str = color_str.lower()
+                if color_str in color_map:
+                    return color_map[color_str]
+                # 尝试解析 hex 颜色
+                if color_str.startswith('#'):
+                    hex_color = color_str.lstrip('#')
+                    return tuple(int(hex_color[i:i+2], 16) for i in (0, 2, 4))
+            
+            # 默认返回白色
+            return (255, 255, 255)
+
+        # 解析颜色
+        font_color = parse_color(style.font_color)
+        bg_color = parse_color(style.bg_color) if style.bg_color else None
+
+        # 尝试加载字体
+        font = None
+        try:
+            # 尝试使用指定的字体
+            font = ImageFont.truetype(style.font, font_size)
+        except:
+            try:
+                # 尝试系统默认字体
+                font = ImageFont.load_default()
+            except:
+                # 如果都失败，手动估算尺寸
+                pass
+
+        # 估算文本尺寸
+        lines = item.text.split('\n')
+        line_count = len(lines)
+        
+        if font:
+            # 使用字体测量
+            max_line_width = 0
+            total_height = 0
+            for line in lines:
+                bbox = font.getbbox(line) if hasattr(font, 'getbbox') else font.getsize(line)
+                if hasattr(font, 'getbbox'):
+                    line_width = bbox[2] - bbox[0]
+                    line_height = bbox[3] - bbox[1]
+                else:
+                    line_width, line_height = bbox
+                max_line_width = max(max_line_width, line_width)
+                total_height += line_height + style.line_spacing
+        else:
+            # 手动估算
+            max_line_len = max(len(line) for line in lines)
+            max_line_width = max_line_len * font_size * 0.6
+            total_height = line_count * (font_size + style.line_spacing)
+
+        # 计算总尺寸（包含内边距）
+        if bg_color:
+            total_width = int(max_line_width + style.padding_x * 2)
+            total_height = int(total_height + style.padding_y * 2)
+        else:
+            total_width = int(max_line_width)
+            total_height = int(total_height)
+
+        # 创建图像
+        # PIL 模式: RGBA (带透明度) 或 RGB
+        if bg_color and style.bg_opacity < 1.0:
+            # 带透明度的背景
+            image = Image.new('RGBA', (total_width, total_height), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(image)
+            
+            # 绘制半透明背景
+            bg_alpha = int(255 * style.bg_opacity)
+            draw.rectangle(
+                [0, 0, total_width, total_height],
+                fill=bg_color + (bg_alpha,)
+            )
+        elif bg_color:
+            # 不透明背景
+            image = Image.new('RGB', (total_width, total_height), bg_color)
+            draw = ImageDraw.Draw(image)
+        else:
+            # 透明背景
+            image = Image.new('RGBA', (total_width, total_height), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(image)
+
+        # 绘制文本
+        if font:
+            # 计算文本起始位置（居中）
+            y_offset = style.padding_y if bg_color else 0
+            
+            for i, line in enumerate(lines):
+                # 获取当前行的尺寸
+                if hasattr(font, 'getbbox'):
+                    bbox = font.getbbox(line)
+                    line_width = bbox[2] - bbox[0]
+                    line_height = bbox[3] - bbox[1]
+                else:
+                    line_width, line_height = font.getsize(line)
+                
+                # 根据对齐方式计算 x 位置
+                if style.alignment == 'left':
+                    x = style.padding_x if bg_color else 0
+                elif style.alignment == 'right':
+                    x = total_width - line_width - (style.padding_x if bg_color else 0)
+                else:  # center
+                    x = (total_width - line_width) // 2
+                
+                # 绘制文本
+                draw.text((x, y_offset), line, fill=font_color, font=font)
+                y_offset += line_height + style.line_spacing
+        else:
+            # 如果没有字体，简单绘制（仅作占位）
+            draw.rectangle([0, 0, total_width, total_height], fill=font_color)
+
+        # 转换为 numpy 数组
+        image_array = np.array(image) if 'np' in dir() else None
+        
+        # 如果 numpy 不可用，需要导入
+        try:
+            import numpy as np
+            image_array = np.array(image)
+        except ImportError:
+            raise RuntimeError("字幕渲染需要 numpy 库，请运行: pip install numpy")
+
+        # 创建 ImageClip
+        # 注意: ImageClip 需要 RGB 或 RGBA 格式的 numpy 数组
+        image_clip = ImageClip(image_array)
+        
+        # 设置持续时间
+        image_clip = image_clip.set_duration(item.end_time - item.start_time)
+
+        return image_clip
 
     def _set_position(self, clip, style: SubtitleStyle, 
                       video_size: Tuple[int, int]):
@@ -471,7 +735,17 @@ class SubtitleProcessor:
         返回:
             输出文件路径列表
         """
-        from .video_processor import VideoProcessor
+        # 尝试导入 VideoProcessor
+        try:
+            from .video_processor import VideoProcessor
+        except ImportError as e:
+            try:
+                from video_editor.core.video_processor import VideoProcessor
+            except ImportError:
+                raise ImportError(
+                    f"无法导入 VideoProcessor: {str(e)}\n"
+                    "请确保完整的包结构存在，并从项目根目录运行程序。"
+                )
 
         # 确保输出目录存在
         os.makedirs(output_dir, exist_ok=True)
